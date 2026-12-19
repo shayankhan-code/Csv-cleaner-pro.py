@@ -1,0 +1,871 @@
+
+import csv
+import os
+import re
+import shutil
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+
+APP_NAME = "CSV Cleaner Pro"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+INPUT_FOLDER = os.path.join(BASE_DIR, "input")
+OUTPUT_FOLDER = os.path.join(BASE_DIR, "output")
+TEST_FOLDER = os.path.join(BASE_DIR, "tests")
+
+for folder in (INPUT_FOLDER, OUTPUT_FOLDER, TEST_FOLDER):
+    os.makedirs(folder, exist_ok=True)
+
+
+# ==========================================
+# CSV READING
+# ==========================================
+
+def read_csv(path):
+    """Read CSV using common encodings and detect delimiter."""
+
+    encodings = ("utf-8-sig", "cp1252", "latin-1")
+
+    for encoding in encodings:
+        try:
+            with open(path, "r", encoding=encoding,
+                      newline="") as file:
+
+                sample = file.read(8192)
+                file.seek(0)
+
+                try:
+                    dialect = csv.Sniffer().sniff(
+                        sample,
+                        delimiters=",;\t|"
+                    )
+                except csv.Error:
+                    dialect = csv.excel
+
+                reader = csv.reader(
+                    file, dialect, strict=True
+                )
+
+                rows = list(reader)
+
+            return rows, encoding, dialect.delimiter
+
+        except (UnicodeDecodeError, csv.Error):
+            continue
+
+    raise ValueError(
+        "Unable to read CSV. Check file formatting."
+    )
+
+
+def find_header(rows):
+    """Find the first non-empty row."""
+
+    for index, row in enumerate(rows):
+        if any(cell.strip() for cell in row):
+            return index
+
+    return None
+
+
+# ==========================================
+# EMAIL VALIDATION
+# ==========================================
+
+def is_valid_email(email):
+    """Check basic email syntax."""
+
+    email = email.strip()
+
+    if not email or len(email) > 254:
+        return False
+
+    pattern = (
+        r"^[A-Za-z0-9._%+-]+@"
+        r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}$"
+    )
+
+    if not re.fullmatch(pattern, email):
+        return False
+
+    if ".." in email:
+        return False
+
+    return True
+
+
+# ==========================================
+# CSV PROCESSING
+# ==========================================
+
+def process_csv(rows, options, email_index=None):
+
+    header_index = find_header(rows)
+
+    if header_index is None:
+        raise ValueError("CSV contains no header.")
+
+    header = rows[header_index][:]
+
+    if options["trim"]:
+        header = [cell.strip() for cell in header]
+
+    expected_columns = len(header)
+
+    if options["email"]:
+        if (
+            email_index is None
+            or not 0 <= email_index < expected_columns
+        ):
+            raise ValueError("Select a valid email column.")
+
+    stats = {
+        "empty": 0,
+        "duplicates": 0,
+        "column_rejected": 0,
+        "email_rejected": 0,
+        "records_kept": 0,
+        "leading_blank_rows": header_index
+    }
+
+    cleaned = []
+    rejected_rows = []
+    invalid_emails = []
+    seen = set()
+
+    for row_index in range(header_index + 1, len(rows)):
+
+        row = rows[row_index][:]
+
+        original_row_number = row_index + 1
+
+        # Remove completely empty rows if selected.
+
+        if not row or all(not cell.strip() for cell in row):
+
+            if options["empty"]:
+                stats["empty"] += 1
+                continue
+
+            cleaned.append(row)
+            stats["records_kept"] += 1
+            continue
+
+        # Trim spaces before validation and duplicates.
+
+        if options["trim"]:
+            row = [cell.strip() for cell in row]
+
+        # Validate column count.
+
+        if (
+            options["columns"]
+            and len(row) != expected_columns
+        ):
+
+            rejected_rows.append([
+                original_row_number,
+                expected_columns,
+                len(row),
+                "Incorrect number of columns",
+                " | ".join(row)
+            ])
+
+            stats["column_rejected"] += 1
+            continue
+
+        # Validate email if selected.
+
+        if options["email"]:
+
+            email = (
+                row[email_index]
+                if email_index < len(row)
+                else ""
+            )
+
+            # Missing email is reported, not rejected.
+
+            if email and not is_valid_email(email):
+
+                invalid_emails.append([
+                    original_row_number,
+                    email,
+                    "Invalid email format",
+                    " | ".join(row)
+                ])
+
+                stats["email_rejected"] += 1
+                continue
+
+        # Remove duplicate records.
+
+        if options["duplicates"]:
+
+            row_key = tuple(row)
+
+            if row_key in seen:
+                stats["duplicates"] += 1
+                continue
+
+            seen.add(row_key)
+
+        cleaned.append(row)
+        stats["records_kept"] += 1
+
+    # Detect missing values without deleting records.
+
+    missing_report = []
+    total_missing = 0
+
+    if options["missing"]:
+
+        for column_index, column_name in enumerate(header):
+
+            count = 0
+
+            for row in cleaned:
+
+                if (
+                    column_index >= len(row)
+                    or not row[column_index].strip()
+                ):
+                    count += 1
+
+            missing_report.append((column_name, count))
+            total_missing += count
+
+    return (
+        header,
+        cleaned,
+        stats,
+        missing_report,
+        total_missing,
+        rejected_rows,
+        invalid_emails
+    )
+
+
+# ==========================================
+# FILE SAVING
+# ==========================================
+
+def save_csv(path, rows):
+
+    with open(
+        path,
+        "w",
+        encoding="utf-8-sig",
+        newline=""
+    ) as file:
+
+        writer = csv.writer(file)
+        writer.writerows(rows)
+
+
+def get_unique_output_paths(name):
+
+    version = 1
+
+    while True:
+
+        suffix = "" if version == 1 else f"_{version}"
+
+        paths = (
+            os.path.join(
+                OUTPUT_FOLDER,
+                f"{name}_original{suffix}.csv"
+            ),
+            os.path.join(
+                OUTPUT_FOLDER,
+                f"{name}_cleaned{suffix}.csv"
+            ),
+            os.path.join(
+                OUTPUT_FOLDER,
+                f"{name}_cleaning_report{suffix}.txt"
+            ),
+            os.path.join(
+                OUTPUT_FOLDER,
+                f"{name}_rejected_rows{suffix}.csv"
+            ),
+            os.path.join(
+                OUTPUT_FOLDER,
+                f"{name}_invalid_emails{suffix}.csv"
+            )
+        )
+
+        if not any(os.path.exists(path) for path in paths):
+            return paths
+
+        version += 1
+
+
+# ==========================================
+# MAIN WINDOW
+# ==========================================
+
+root = tk.Tk()
+
+root.title(APP_NAME)
+root.geometry("520x720")
+
+selected_file = tk.StringVar(master=root)
+email_column = tk.StringVar(master=root)
+
+feature_vars = {
+    "duplicates": tk.BooleanVar(master=root, value=True),
+    "empty": tk.BooleanVar(master=root, value=True),
+    "trim": tk.BooleanVar(master=root, value=True),
+    "missing": tk.BooleanVar(master=root, value=True),
+    "columns": tk.BooleanVar(master=root, value=True),
+    "email": tk.BooleanVar(master=root, value=False)
+}
+
+all_var = tk.BooleanVar(master=root, value=False)
+
+loaded_rows = []
+loaded_header = []
+email_choices = {}
+
+
+# ==========================================
+# PREVIEW
+# ==========================================
+
+def show_preview(rows):
+
+    preview_text.delete("1.0", tk.END)
+
+    if not rows:
+        preview_text.insert(
+            tk.END, "No records to preview."
+        )
+        return
+
+    for row in rows[:11]:
+
+        preview_text.insert(
+            tk.END,
+            " | ".join(str(cell) for cell in row) + "\n"
+        )
+
+
+# ==========================================
+# FEATURE CONTROLS
+# ==========================================
+
+def update_select_all():
+
+    all_selected = all(
+        variable.get()
+        for variable in feature_vars.values()
+    )
+
+    all_var.set(all_selected)
+
+
+def update_email_dropdown():
+
+    if feature_vars["email"].get() and email_choices:
+        email_dropdown.config(state="readonly")
+    else:
+        email_dropdown.config(state="disabled")
+
+
+def select_all():
+
+    value = all_var.get()
+
+    for variable in feature_vars.values():
+        variable.set(value)
+
+    update_email_dropdown()
+
+
+def feature_changed():
+
+    update_select_all()
+    update_email_dropdown()
+
+
+# ==========================================
+# OPEN CSV FILE
+# ==========================================
+
+def open_file():
+
+    global loaded_rows, loaded_header, email_choices
+
+    path = filedialog.askopenfilename(
+        initialdir=INPUT_FOLDER,
+        title="Select CSV file",
+        filetypes=[("CSV files", "*.csv")]
+    )
+
+    if not path:
+        return
+
+    try:
+
+        rows, encoding, delimiter = read_csv(path)
+
+        header_index = find_header(rows)
+
+        if header_index is None:
+            raise ValueError("The selected CSV is empty.")
+
+        loaded_rows = rows
+        loaded_header = rows[header_index][:]
+
+        selected_file.set(path)
+
+        email_choices = {}
+
+        for index, column in enumerate(loaded_header):
+
+            label = f"{index + 1}: {column or '(blank header)'}"
+
+            email_choices[label] = index
+
+        email_dropdown["values"] = list(email_choices.keys())
+
+        # Do not automatically select an email column.
+
+        email_column.set("")
+
+        show_preview(rows[header_index:])
+
+        update_email_dropdown()
+
+        messagebox.showinfo(
+            "File Loaded",
+            f"File loaded successfully.\n\n"
+            f"Encoding: {encoding}\n"
+            f"Delimiter: {repr(delimiter)}\n"
+            f"Columns: {len(loaded_header)}"
+        )
+
+    except Exception as error:
+
+        messagebox.showerror(
+            "File Error", str(error)
+        )
+
+
+# ==========================================
+# CLEAN AND SAVE
+# ==========================================
+
+def clean_and_save():
+
+    if not selected_file.get():
+
+        messagebox.showwarning(
+            "No File",
+            "Please select a CSV file first."
+        )
+        return
+
+    if not any(v.get() for v in feature_vars.values()):
+
+        messagebox.showwarning(
+            "No Operation",
+            "Select at least one operation."
+        )
+        return
+
+    try:
+
+        options = {
+            key: variable.get()
+            for key, variable in feature_vars.items()
+        }
+
+        email_index = None
+
+        if options["email"]:
+
+            choice = email_column.get()
+
+            if choice not in email_choices:
+                raise ValueError(
+                    "Please select the correct email column."
+                )
+
+            email_index = email_choices[choice]
+
+        rows, encoding, delimiter = read_csv(
+            selected_file.get()
+        )
+
+        (
+            header,
+            cleaned,
+            stats,
+            missing_report,
+            total_missing,
+            rejected_rows,
+            invalid_emails
+        ) = process_csv(
+            rows,
+            options,
+            email_index
+        )
+
+        name = os.path.splitext(
+            os.path.basename(selected_file.get())
+        )[0]
+
+        (
+            original_path,
+            cleaned_path,
+            report_path,
+            rejected_path,
+            invalid_path
+        ) = get_unique_output_paths(name)
+
+        output_files = []
+
+        # Preserve the original file.
+
+        shutil.copy2(
+            selected_file.get(),
+            original_path
+        )
+
+        output_files.append(original_path)
+
+        # Save cleaned CSV.
+
+        save_csv(
+            cleaned_path,
+            [header] + cleaned
+        )
+
+        output_files.append(cleaned_path)
+
+        # Save rejected rows.
+
+        if options["columns"]:
+
+            save_csv(
+                rejected_path,
+                [[
+                    "Original Row Number",
+                    "Expected Columns",
+                    "Found Columns",
+                    "Reason",
+                    "Row Data"
+                ]] + rejected_rows
+            )
+
+            output_files.append(rejected_path)
+
+        # Save invalid emails.
+
+        if options["email"]:
+
+            save_csv(
+                invalid_path,
+                [[
+                    "Original Row Number",
+                    "Email",
+                    "Reason",
+                    "Row Data"
+                ]] + invalid_emails
+            )
+
+            output_files.append(invalid_path)
+
+        # Build cleaning report.
+
+        report = []
+
+        report.append("CSV CLEANER PRO - CLEANING REPORT")
+        report.append("=" * 40)
+
+        report.append(
+            f"Original file: {os.path.basename(selected_file.get())}"
+        )
+
+        report.append(f"Encoding: {encoding}")
+        report.append(f"Delimiter: {repr(delimiter)}")
+
+        report.append("")
+        report.append("SELECTED OPERATIONS")
+        report.append("-" * 40)
+
+        feature_names = {
+            "duplicates": "Remove duplicate records",
+            "empty": "Remove empty rows",
+            "trim": "Trim unnecessary spaces",
+            "missing": "Detect missing values",
+            "columns": "Validate column counts",
+            "email": "Validate email addresses"
+        }
+
+        for key, enabled in options.items():
+
+            if enabled:
+                report.append(f"- {feature_names[key]}")
+
+        report.append("")
+        report.append("CLEANING RESULTS")
+        report.append("-" * 40)
+
+        report.append(
+            f"Leading blank rows before header: "
+            f"{stats['leading_blank_rows']}"
+        )
+
+        report.append(
+            f"Empty rows removed: {stats['empty']}"
+        )
+
+        report.append(
+            f"Duplicates removed: {stats['duplicates']}"
+        )
+
+        report.append(
+            f"Incorrect-column rows rejected: "
+            f"{stats['column_rejected']}"
+        )
+
+        report.append(
+            f"Invalid-email rows rejected: "
+            f"{stats['email_rejected']}"
+        )
+
+        report.append(
+            f"Records kept: {stats['records_kept']}"
+        )
+
+        if options["missing"]:
+
+            report.append("")
+            report.append("MISSING VALUES")
+            report.append("-" * 40)
+
+            for column, count in missing_report:
+                report.append(f"{column}: {count}")
+
+            report.append(
+                f"Total missing values: {total_missing}"
+            )
+
+            report.append(
+                "Note: Records with missing values are retained."
+            )
+
+        report.append("")
+        report.append("OUTPUT FILES")
+        report.append("-" * 40)
+
+        report.append(
+            f"Original copy: {os.path.basename(original_path)}"
+        )
+
+        report.append(
+            f"Cleaned CSV: {os.path.basename(cleaned_path)}"
+        )
+
+        if options["columns"]:
+
+            report.append(
+                f"Rejected rows: {os.path.basename(rejected_path)}"
+            )
+
+        if options["email"]:
+
+            report.append(
+                f"Invalid emails: {os.path.basename(invalid_path)}"
+            )
+
+        report_path = os.path.join(
+            OUTPUT_FOLDER,
+            os.path.basename(report_path)
+        )
+
+        with open(
+            report_path,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            file.write("\n".join(report) + "\n")
+
+        output_files.append(report_path)
+
+        # Display cleaned data.
+
+        show_preview([header] + cleaned)
+
+        messagebox.showinfo(
+            "Cleaning Complete",
+            "CSV cleaning completed successfully.\n\n"
+            + "\n".join(
+                os.path.basename(path)
+                for path in output_files
+            )
+            + f"\n\nOutput folder:\n{OUTPUT_FOLDER}"
+        )
+
+    except Exception as error:
+
+        messagebox.showerror(
+            "Cleaning Error",
+            str(error)
+        )
+
+
+# ==========================================
+# GUI DESIGN
+# ==========================================
+
+title_label = tk.Label(
+    root,
+    text=APP_NAME,
+    font=("Arial", 18, "bold")
+)
+
+title_label.pack(pady=10)
+
+tk.Label(
+    root,
+    text="Select a CSV file to begin"
+).pack()
+
+file_frame = tk.Frame(root)
+file_frame.pack(fill="x", padx=10, pady=5)
+
+tk.Entry(
+    file_frame,
+    textvariable=selected_file,
+    state="readonly"
+).pack(
+    side="left",
+    fill="x",
+    expand=True
+)
+
+tk.Button(
+    file_frame,
+    text="Browse",
+    command=open_file
+).pack(side="right", padx=5)
+
+
+# Cleaning operations
+
+tk.Label(
+    root,
+    text="Choose Cleaning Operations",
+    font=("Arial", 12, "bold")
+).pack(pady=8)
+
+tk.Checkbutton(
+    root,
+    text="Select All",
+    variable=all_var,
+    command=select_all
+).pack(anchor="w", padx=20)
+
+feature_labels = [
+    ("duplicates", "Remove duplicate records"),
+    ("empty", "Remove empty rows"),
+    ("trim", "Trim unnecessary spaces"),
+    ("missing", "Detect missing values"),
+    ("columns", "Validate column counts"),
+    ("email", "Validate email addresses")
+]
+
+for key, label in feature_labels:
+
+    tk.Checkbutton(
+        root,
+        text=label,
+        variable=feature_vars[key],
+        command=feature_changed
+    ).pack(anchor="w", padx=35)
+
+
+# Email selection
+
+tk.Label(
+    root,
+    text="Select Email Column:"
+).pack(anchor="w", padx=20, pady=(8, 2))
+
+email_dropdown = ttk.Combobox(
+    root,
+    textvariable=email_column,
+    state="disabled"
+)
+
+email_dropdown.pack(fill="x", padx=20)
+
+
+# Clean button
+
+tk.Button(
+    root,
+    text="CLEAN CSV",
+    command=clean_and_save,
+    font=("Arial", 13, "bold"),
+    bg="#287A45",
+    fg="white",
+    height=2
+).pack(fill="x", padx=20, pady=15)
+
+
+# Preview
+
+tk.Label(
+    root,
+    text="CSV Preview (first 10 records)",
+    font=("Arial", 11, "bold")
+).pack(pady=5)
+
+preview_frame = tk.Frame(root)
+
+preview_frame.pack(
+    fill="both",
+    expand=True,
+    padx=10,
+    pady=5
+)
+
+preview_scroll = tk.Scrollbar(preview_frame)
+preview_scroll.pack(side="right", fill="y")
+
+preview_text = tk.Text(
+    preview_frame,
+    height=12,
+    wrap="none",
+    yscrollcommand=preview_scroll.set
+)
+
+preview_text.pack(
+    side="left",
+    fill="both",
+    expand=True
+)
+
+preview_scroll.config(
+    command=preview_text.yview
+)
+
+
+tk.Label(
+    root,
+    text="Original files are preserved. Results saved in output/",
+    font=("Arial", 9)
+).pack(pady=8)
+
+
+# ==========================================
+# START APPLICATION
+# ==========================================
+
+root.mainloop()
