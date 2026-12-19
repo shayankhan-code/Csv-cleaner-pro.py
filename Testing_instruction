@@ -1,0 +1,34 @@
+Manual testing checklist
+Use only the invented records in sample_data.csv or other fake/anonymized data.
+Basic test
+Run csv_cleaner_pro.py.
+Browse to sample_data.csv.
+Confirm that the preview displays the header and records.
+Leave the default options selected and run cleaning.
+Inspect every generated output file in output/.
+Expected checks
+With all default options selected (email validation is off):
+Leading/trailing spaces should be trimmed.
+The completely blank row should be removed.
+The duplicate Sara Khan record should be removed.
+The missing Email, City, and other blank values should remain in the cleaned file and be counted in the report.
+The invalid email should remain because email validation is off.
+The original input file should remain unchanged.
+The cleaned file should retain the source comma delimiter.
+Email validation test
+Enable Validate email addresses.
+Select the Email column in the dropdown.
+Run cleaning.
+Confirm that the row containing wrong-email is written to the invalid-emails report and is not in the cleaned output.
+Confirm that the blank email value is retained and counted as missing if missing-value detection is enabled.
+Additional cases to test
+A semicolon-delimited file.
+A tab-delimited file.
+A pipe-delimited file.
+A file with spaces before the header.
+A file with inconsistent column counts.
+A file containing only a header.
+An empty file.
+A file with non-ASCII names.
+Run the same input more than once and confirm that output files receive suffixes rather than being overwritten.
+Record the actual results. Do not claim a test passed until you have run it and checked the output.
